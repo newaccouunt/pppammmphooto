@@ -1,10 +1,6 @@
 """
-pan.py — PAN → photo/CKYC lookup
-ULTIMATE FASTAPI VERSION:
-- Async (httpx) for max speed
-- Direct request first, proxy ONLY on rate-limit/403/429/timeout
-- Background proxy scanner (50+ sources)
-- Render.com ready
+app.py — PAN -> photo/CKYC lookup (FastAPI, Render.com ready)
+Direct-first, proxy-fallback on rate-limit/403/429/timeout.
 """
 
 import asyncio
@@ -26,12 +22,11 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 from requests.adapters import HTTPAdapter
 
-# ════════════════════════════════════════════════════════════════════
+# ============================================================
 # CONFIG
-# ════════════════════════════════════════════════════════════════════
+# ============================================================
 PANPHOTO_K3 = "bJHUlQb0eWJnp3NFiLB8CGyZHHPSe5sg"
 PANPHOTO_CHANNEL = "Turtlemint Insurance Broker"
 PANPHOTO_TM = "https://app.turtlemintinsurance.com"
@@ -41,10 +36,16 @@ PANPHOTO_UA = (
 )
 PANPHOTO_SEED_REG = "MP54ZC9416"
 PANPHOTO_SEED_VEH = {
-    "ownerFirstName": "Test", "ownerLastName": "User", "reg1": "MP",
+    "ownerFirstName": "Test",
+    "ownerLastName": "User",
+    "reg1": "MP",
     "rto": {"rtoCode": "MP54", "lntLoc": "Umariya"},
-    "registrationDate": "10/12/2020", "make": "TVS", "model": "Sport",
-    "year": "2020", "fuel": "Petrol", "displayVariant": "STD (110 CC)",
+    "registrationDate": "10/12/2020",
+    "make": "TVS",
+    "model": "Sport",
+    "year": "2020",
+    "fuel": "Petrol",
+    "displayVariant": "STD (110 CC)",
     "vehicleId": "4391",
 }
 PANPHOTO_HDFC_URL = "https://ekyc-prod.hdfcergo.com/e-kyc/V2/primary/newLiteApi"
@@ -52,15 +53,15 @@ PANPHOTO_PREMIUM_KEYS = "hdfc-tw-comprehensive"
 PANPHOTO_TOKEN_TTL = 600
 PAN_RE = re.compile(r"^[A-Z]{5}[0-9]{4}[A-Z]$")
 
-# ── Direct vs Proxy strategy ───────────────────────────────────────
-DIRECT_TIMEOUT = 8.0          # direct request timeout (fast)
-PROXY_TIMEOUT = 25.0          # proxy timeout (slow but allowed)
-MAX_DIRECT_ATTEMPTS = 2       # try direct first, 2 times
-MAX_PROXY_ATTEMPTS = 6        # then proxy, 6 times
-RETRY_ON_STATUS = {401, 403, 429, 502, 503, 504}  # these trigger proxy
+# Direct vs Proxy strategy
+DIRECT_TIMEOUT = 8.0
+PROXY_TIMEOUT = 25.0
+MAX_DIRECT_ATTEMPTS = 2
+MAX_PROXY_ATTEMPTS = 6
+RETRY_ON_STATUS = {401, 403, 429, 502, 503, 504}
 
-# ── Scanner ────────────────────────────────────────────────────────
-SCAN_INTERVAL = 120           # scan every 2 min (less CPU on Render)
+# Scanner
+SCAN_INTERVAL = 120
 SCAN_WORKERS = 200
 TCP_TIMEOUT = 1.5
 VALIDATE_URL = "http://api.ipify.org?format=json"
@@ -68,9 +69,9 @@ VALIDATE_TIMEOUT = 4.0
 MAX_POOL = 800
 DEAD_TTL = 180
 
-# ════════════════════════════════════════════════════════════════════
+# ============================================================
 # PROXY SOURCES
-# ════════════════════════════════════════════════════════════════════
+# ============================================================
 PROXY_SOURCES = [
     "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all&ssl=all&anonymity=all",
     "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all&ssl=yes&anonymity=all",
@@ -119,34 +120,40 @@ PROXY_SOURCES = [
     "https://www.sslproxies.org/",
     "https://www.us-proxy.org/",
 ]
+
 _IP_PORT_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}:\d+\b")
 
-# ════════════════════════════════════════════════════════════════════
+# ============================================================
 # STATE
-# ════════════════════════════════════════════════════════════════════
-_live_pool: list[str] = []
+# ============================================================
+_live_pool = []
 _live_lock = threading.Lock()
-_dead: dict[str, float] = {}
+_dead = {}
 _dead_lock = threading.Lock()
 _last_scan = 0.0
 _scan_running = False
 _scan_lock = threading.Lock()
 _stats = {
-    "requests": 0, "direct_ok": 0, "proxy_ok": 0, "failed": 0,
-    "scans": 0, "last_candidates": 0, "last_validated": 0,
+    "requests": 0,
+    "direct_ok": 0,
+    "proxy_ok": 0,
     "proxy_fallback": 0,
+    "failed": 0,
+    "scans": 0,
+    "last_candidates": 0,
+    "last_validated": 0,
 }
 _stats_lock = threading.Lock()
 
 
-def _bump(key: str, n: int = 1):
+def _bump(key, n=1):
     with _stats_lock:
         _stats[key] = _stats.get(key, 0) + n
 
 
-# ════════════════════════════════════════════════════════════════════
+# ============================================================
 # CRYPTO
-# ════════════════════════════════════════════════════════════════════
+# ============================================================
 def _panphoto_key():
     salt = hashlib.sha1(PANPHOTO_K3.encode()).hexdigest().encode()
     return hashlib.pbkdf2_hmac("sha512", PANPHOTO_K3.encode(), salt, 9921, dklen=32)
@@ -165,14 +172,17 @@ def _panphoto_encrypt(data):
 def _panphoto_decrypt(enc_str):
     def fp(s):
         return s + "=" * (-len(s) % 4)
+
     a, b = enc_str.split(":")
-    iv, ct = base64.b64decode(fp(a)), base64.b64decode(fp(b))
+    iv = base64.b64decode(fp(a))
+    ct = base64.b64decode(fp(b))
     plain = unpad(AES.new(_PANPHOTO_KEY, AES.MODE_CBC, iv).decrypt(ct), 16)
     return json.loads(plain.decode())
 
-# ════════════════════════════════════════════════════════════════════
-# PROXY SCANNER (runs in background thread)
-# ════════════════════════════════════════════════════════════════════
+
+# ============================================================
+# PROXY SCANNER
+# ============================================================
 def _fetch_one(url, session):
     try:
         r = session.get(url, timeout=10)
@@ -188,7 +198,10 @@ def _fetch_one(url, session):
 
 def fetch_all_candidates():
     s = requests.Session()
-    s.headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"
+    s.headers["User-Agent"] = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "Chrome/120.0.0.0 Safari/537.36"
+    )
     ad = HTTPAdapter(pool_connections=50, pool_maxsize=100)
     s.mount("https://", ad)
     s.mount("http://", ad)
@@ -305,7 +318,10 @@ def scan_and_validate():
             existing = [p for p in _live_pool if not _is_dead(p)]
             merged = list(dict.fromkeys(existing + live))
             _live_pool[:] = merged[:MAX_POOL]
-            print(f"[scan] pool={len(_live_pool)} (existing={len(existing)}, new={len(live)})")
+            print(
+                f"[scan] pool={len(_live_pool)} "
+                f"(existing={len(existing)}, new={len(live)})"
+            )
         _last_scan = time.time()
     except Exception as e:
         print(f"[scan] error: {e}")
@@ -338,17 +354,17 @@ def get_proxy():
                 break
     return random.choice(alive) if alive else None
 
-# ════════════════════════════════════════════════════════════════════
-# TOKEN (sync — token generate fast, no proxy needed)
-# ════════════════════════════════════════════════════════════════════
+
+# ============================================================
+# TOKEN
+# ============================================================
 _token_cache = {"token": "", "expires_at": 0.0}
 _token_lock = threading.Lock()
 _token_gen_lock = threading.Lock()
+_tm_client = None
 
-_tm_client: httpx.Client | None = None
 
-
-def _get_tm_client() -> httpx.Client:
+def _get_tm_client():
     global _tm_client
     if _tm_client is None:
         _tm_client = httpx.Client(
@@ -367,7 +383,12 @@ def _get_tm_client() -> httpx.Client:
 def _panphoto_walk_hdfc_id(obj):
     if isinstance(obj, dict):
         key = str(obj.get("key") or obj.get("productCode") or "")
-        insurer = str(obj.get("insurer") or obj.get("insurerCode") or obj.get("insurerProvider") or "")
+        insurer = str(
+            obj.get("insurer")
+            or obj.get("insurerCode")
+            or obj.get("insurerProvider")
+            or ""
+        )
         if ("hdfc" in key.lower() or insurer.upper() == "HDFC") and obj.get("_id"):
             return obj["_id"]
         for v in obj.values():
@@ -382,7 +403,7 @@ def _panphoto_walk_hdfc_id(obj):
     return None
 
 
-def _generate_token_sync() -> str:
+def _generate_token_sync():
     s = _get_tm_client()
     veh = PANPHOTO_SEED_VEH
     name = f"{veh['ownerFirstName']} {veh['ownerLastName']}"
@@ -393,26 +414,54 @@ def _generate_token_sync() -> str:
         "utmUrl": f"{PANPHOTO_TM}/v2/two-wheeler-insurance/two-wheeler-profile",
     }
     body = {
-        "initialReqFlag": True, "vertical": "TW", "_id": request_id, "isAsync": True,
-        "requestType": "INITIAL", "policyType": "comprehensive",
-        "customerName": name, "userMobile": "", "stateCode": veh["reg1"],
-        "utmParams": utm, "newProfileFlow": False, "newCheckoutFlow": False,
+        "initialReqFlag": True,
+        "vertical": "TW",
+        "_id": request_id,
+        "isAsync": True,
+        "requestType": "INITIAL",
+        "policyType": "comprehensive",
+        "customerName": name,
+        "userMobile": "",
+        "stateCode": veh["reg1"],
+        "utmParams": utm,
+        "newProfileFlow": False,
+        "newCheckoutFlow": False,
         "motorPremiumRequest": {
-            "type": "async", "requestId": request_id, "customerName": name,
-            "initialReqFlag": True, "tenant": None, "vertical": "TW", "isPaid": "No",
-            "newProfileFlow": False, "newCheckoutFlow": False,
+            "type": "async",
+            "requestId": request_id,
+            "customerName": name,
+            "initialReqFlag": True,
+            "tenant": None,
+            "vertical": "TW",
+            "isPaid": "No",
+            "newProfileFlow": False,
+            "newCheckoutFlow": False,
             "isRegisteredOwnerDifferent": False,
-            "rtoId": veh["rto"]["rtoCode"], "rtoDesp": veh["rto"]["lntLoc"],
-            "registrationNo": PANPHOTO_SEED_REG, "registrationDate": veh["registrationDate"],
-            "businessType": 0, "userStateCode": veh["reg1"],
-            "make": veh["make"], "model": veh["model"], "year": int(veh["year"]),
-            "fuel": veh["fuel"], "variant": veh["displayVariant"],
+            "rtoId": veh["rto"]["rtoCode"],
+            "rtoDesp": veh["rto"]["lntLoc"],
+            "registrationNo": PANPHOTO_SEED_REG,
+            "registrationDate": veh["registrationDate"],
+            "businessType": 0,
+            "userStateCode": veh["reg1"],
+            "make": veh["make"],
+            "model": veh["model"],
+            "year": int(veh["year"]),
+            "fuel": veh["fuel"],
+            "variant": veh["displayVariant"],
             "vehicleId": veh["vehicleId"],
-            "isIndividual": True, "expiryFlag": True, "expiryInTwoDays": False,
-            "isExpiryDateSet": False, "unknownNCBFlag": False, "eligibleForNCB": False,
+            "isIndividual": True,
+            "expiryFlag": True,
+            "expiryInTwoDays": False,
+            "isExpiryDateSet": False,
+            "unknownNCBFlag": False,
+            "eligibleForNCB": False,
             "isPreviousPolicyFromSameBroker": False,
-            "comprehensive": {}, "tp": {}, "od": {},
-            "utmParams": utm, "policyType": "comprehensive", "sspSelected": False,
+            "comprehensive": {},
+            "tp": {},
+            "od": {},
+            "utmParams": utm,
+            "policyType": "comprehensive",
+            "sspSelected": False,
         },
     }
     pr = s.post(f"{PANPHOTO_TM}/api/platform/v0/premiums/request", json=body)
@@ -423,9 +472,12 @@ def _generate_token_sync() -> str:
         data = s.get(
             f"{PANPHOTO_TM}/api/platform/v0/premiums/result",
             params={
-                "keyList": PANPHOTO_PREMIUM_KEYS, "policyType": "comprehensive",
-                "requestId": request_id, "type": "quote",
-                "uid": uid, "vertical": "TW",
+                "keyList": PANPHOTO_PREMIUM_KEYS,
+                "policyType": "comprehensive",
+                "requestId": request_id,
+                "type": "quote",
+                "uid": uid,
+                "vertical": "TW",
             },
         ).json()
         premium_result_id = _panphoto_walk_hdfc_id(data)
@@ -441,9 +493,12 @@ def _generate_token_sync() -> str:
             "checkout": {
                 "motorVerticalEnum": "TW",
                 "premiumResultId": premium_result_id,
-                "event": "create", "productType": "PRODUCT",
-                "userSelectedPremiumYear": "1", "isIndividual": True,
-                "paOwnerDriver": 0, "resetInspectionDetails": True,
+                "event": "create",
+                "productType": "PRODUCT",
+                "userSelectedPremiumYear": "1",
+                "isIndividual": True,
+                "paOwnerDriver": 0,
+                "resetInspectionDetails": True,
                 "checkForInspection": False,
                 "userSelectedPaOwnerDriverReason": "Have SA-CPA with CSI>=15 Lakhs",
             },
@@ -451,7 +506,9 @@ def _generate_token_sync() -> str:
     ).json()
     app_id = kyc["data"]["applicationId"]
     redir = kyc["data"]["redirectUrl"]
-    kyc_token = urllib.parse.parse_qs(urllib.parse.urlparse(redir).query)["token"][0]
+    kyc_token = urllib.parse.parse_qs(
+        urllib.parse.urlparse(redir).query
+    )["token"][0]
     proc = s.post(
         f"https://kyc.turtlefin.io/api/kyc/v1/process/{app_id}",
         headers={
@@ -463,10 +520,12 @@ def _generate_token_sync() -> str:
         json={"kycType": "OVD", "applicationId": app_id},
     ).json()
     partner_url = proc["data"]["url"]
-    return urllib.parse.parse_qs(urllib.parse.urlparse(partner_url).query)["token"][0]
+    return urllib.parse.parse_qs(
+        urllib.parse.urlparse(partner_url).query
+    )["token"][0]
 
 
-def _panphoto_token(force=False) -> str:
+def _panphoto_token(force=False):
     if not force:
         with _token_lock:
             tok = _token_cache["token"]
@@ -484,13 +543,14 @@ def _panphoto_token(force=False) -> str:
             _token_cache["expires_at"] = time.time() + PANPHOTO_TOKEN_TTL
         return token
 
-# ════════════════════════════════════════════════════════════════════
-# SMART LOOKUP — DIRECT FIRST, PROXY ON RATE-LIMIT
-# ════════════════════════════════════════════════════════════════════
-_hdfc_client: httpx.Client | None = None
+
+# ============================================================
+# SMART LOOKUP — DIRECT FIRST, PROXY FALLBACK
+# ============================================================
+_hdfc_client = None
 
 
-def _get_hdfc_client() -> httpx.Client:
+def _get_hdfc_client():
     global _hdfc_client
     if _hdfc_client is None:
         _hdfc_client = httpx.Client(
@@ -501,7 +561,7 @@ def _get_hdfc_client() -> httpx.Client:
     return _hdfc_client
 
 
-async def _hdfc_post_direct(body: dict, headers: dict, timeout: float) -> httpx.Response:
+async def _hdfc_post_direct(body, headers, timeout):
     client = _get_hdfc_client()
     return await asyncio.to_thread(
         client.post,
@@ -512,7 +572,7 @@ async def _hdfc_post_direct(body: dict, headers: dict, timeout: float) -> httpx.
     )
 
 
-async def _hdfc_post_proxy(body: dict, headers: dict, proxy: str, timeout: float) -> httpx.Response:
+async def _hdfc_post_proxy(body, headers, proxy, timeout):
     client = _get_hdfc_client()
     return await asyncio.to_thread(
         client.post,
@@ -524,7 +584,7 @@ async def _hdfc_post_proxy(body: dict, headers: dict, proxy: str, timeout: float
     )
 
 
-def _build_headers(token: str) -> dict:
+def _build_headers(token):
     return {
         "User-Agent": PANPHOTO_UA,
         "Accept": "application/json",
@@ -535,14 +595,13 @@ def _build_headers(token: str) -> dict:
     }
 
 
-def _parse_response(r: httpx.Response, code: str, mode: str, proxy: str | None, attempt: int):
-    """Returns (result_dict, should_retry, http_status)"""
+def _parse_response(r, code, mode, proxy, attempt):
     status = r.status_code
     if status in RETRY_ON_STATUS or not r.text:
         return None, True, status
     try:
         raw = _panphoto_decrypt(r.json()["enc_response"])
-    except Exception as e:
+    except Exception:
         return None, True, status
 
     if not raw.get("success"):
@@ -550,8 +609,10 @@ def _parse_response(r: httpx.Response, code: str, mode: str, proxy: str | None, 
         if "Cannot read properties" in str(msg):
             msg = "No record found for this PAN"
         return {
-            "status": "error", "pan": code,
-            "upstream_http": status, "message": msg,
+            "status": "error",
+            "pan": code,
+            "upstream_http": status,
+            "message": msg,
             "via": {"mode": mode, "proxy": proxy, "attempt": attempt},
         }, False, status
 
@@ -570,79 +631,123 @@ def _parse_response(r: httpx.Response, code: str, mode: str, proxy: str | None, 
     }, False, status
 
 
-async def _panphoto_lookup_async(code: str) -> dict:
-    """
-    Strategy:
-    1. Try DIRECT (2 attempts, 8s timeout) — fast path
-    2. If rate-limited/403/429/timeout → fallback to PROXY (6 attempts, 25s timeout)
-    """
+async def _panphoto_lookup_async(code):
     _bump("requests")
     attempts_log = []
 
-    # ── PHASE 1: DIRECT ──
+    # PHASE 1: DIRECT
     for i in range(MAX_DIRECT_ATTEMPTS):
-        force_token = i > 0 and attempts_log and attempts_log[-1].get("http") in (401, 403)
+        force_token = (
+            i > 0
+            and attempts_log
+            and attempts_log[-1].get("http") in (401, 403)
+        )
         try:
             token = await asyncio.to_thread(_panphoto_token, force_token)
         except Exception as exc:
-            attempts_log.append({"attempt": i, "mode": "direct", "status": f"token err: {str(exc)[:60]}"})
+            attempts_log.append(
+                {"attempt": i, "mode": "direct", "status": f"token err: {str(exc)[:60]}"}
+            )
             continue
 
-        body = {"enc_request": _panphoto_encrypt({
-            "pan": code, "txn_id": "", "channel": PANPHOTO_CHANNEL, "uniqueId": "",
-        })}
+        body = {
+            "enc_request": _panphoto_encrypt(
+                {
+                    "pan": code,
+                    "txn_id": "",
+                    "channel": PANPHOTO_CHANNEL,
+                    "uniqueId": "",
+                }
+            )
+        }
         headers = _build_headers(token)
         try:
             r = await _hdfc_post_direct(body, headers, DIRECT_TIMEOUT)
         except Exception as exc:
-            attempts_log.append({"attempt": i, "mode": "direct", "status": f"err: {str(exc)[:60]}"})
+            attempts_log.append(
+                {"attempt": i, "mode": "direct", "status": f"err: {str(exc)[:60]}"}
+            )
             print(f"[lookup] direct attempt {i} error: {str(exc)[:60]}")
             continue
 
-        result, should_retry, http_status = _parse_response(r, code, "direct", None, i)
-        attempts_log.append({"attempt": i, "mode": "direct", "http": http_status,
-                              "status": "retry" if should_retry else "ok"})
+        result, should_retry, http_status = _parse_response(
+            r, code, "direct", None, i
+        )
+        attempts_log.append(
+            {
+                "attempt": i,
+                "mode": "direct",
+                "http": http_status,
+                "status": "retry" if should_retry else "ok",
+            }
+        )
         if not should_retry and result:
             if result["status"] == "success":
                 _bump("direct_ok")
-                print(f"[lookup] ✓ {code} DIRECT (attempt {i})")
+                print(f"[lookup] OK {code} DIRECT (attempt {i})")
             result["via"]["attempts"] = attempts_log
             return result
-        print(f"[lookup] direct attempt {i} -> HTTP {http_status} → switching to proxy")
+        print(f"[lookup] direct attempt {i} -> HTTP {http_status} -> switching to proxy")
 
-    # ── PHASE 2: PROXY FALLBACK ──
+    # PHASE 2: PROXY FALLBACK
     _bump("proxy_fallback")
-    print(f"[lookup] {code} → PROXY fallback (rate-limit/403/timeout detected)")
+    print(f"[lookup] {code} -> PROXY fallback (rate-limit/403/timeout)")
     for i in range(MAX_PROXY_ATTEMPTS):
         force_token = attempts_log and attempts_log[-1].get("http") in (401, 403)
         try:
             token = await asyncio.to_thread(_panphoto_token, force_token)
         except Exception as exc:
-            attempts_log.append({"attempt": i, "mode": "proxy", "status": f"token err: {str(exc)[:60]}"})
+            attempts_log.append(
+                {"attempt": i, "mode": "proxy", "status": f"token err: {str(exc)[:60]}"}
+            )
             continue
 
         proxy = await asyncio.to_thread(get_proxy)
         if not proxy:
-            attempts_log.append({"attempt": i, "mode": "proxy", "status": "no proxy available"})
+            attempts_log.append(
+                {"attempt": i, "mode": "proxy", "status": "no proxy available"}
+            )
             await asyncio.sleep(1.0)
             continue
 
-        body = {"enc_request": _panphoto_encrypt({
-            "pan": code, "txn_id": "", "channel": PANPHOTO_CHANNEL, "uniqueId": "",
-        })}
+        body = {
+            "enc_request": _panphoto_encrypt(
+                {
+                    "pan": code,
+                    "txn_id": "",
+                    "channel": PANPHOTO_CHANNEL,
+                    "uniqueId": "",
+                }
+            )
+        }
         headers = _build_headers(token)
         try:
             r = await _hdfc_post_proxy(body, headers, proxy, PROXY_TIMEOUT)
         except Exception as exc:
             mark_dead(proxy)
-            attempts_log.append({"attempt": i, "mode": "proxy", "proxy": proxy,
-                                  "status": f"err: {str(exc)[:60]}"})
+            attempts_log.append(
+                {
+                    "attempt": i,
+                    "mode": "proxy",
+                    "proxy": proxy,
+                    "status": f"err: {str(exc)[:60]}",
+                }
+            )
             print(f"[lookup] proxy {i} {proxy} err: {str(exc)[:60]}")
             continue
 
-        result, should_retry, http_status = _parse_response(r, code, "proxy", proxy, i)
-        attempts_log.append({"attempt": i, "mode": "proxy", "proxy": proxy, "http": http_status,
-                              "status": "retry" if should_retry else "ok"})
+        result, should_retry, http_status = _parse_response(
+            r, code, "proxy", proxy, i
+        )
+        attempts_log.append(
+            {
+                "attempt": i,
+                "mode": "proxy",
+                "proxy": proxy,
+                "http": http_status,
+                "status": "retry" if should_retry else "ok",
+            }
+        )
         if should_retry:
             mark_dead(proxy)
             print(f"[lookup] proxy {i} {proxy} -> HTTP {http_status}, retry")
@@ -650,7 +755,7 @@ async def _panphoto_lookup_async(code: str) -> dict:
         if result:
             if result["status"] == "success":
                 _bump("proxy_ok")
-                print(f"[lookup] ✓ {code} PROXY {proxy} (attempt {i})")
+                print(f"[lookup] OK {code} PROXY {proxy} (attempt {i})")
             result["via"]["attempts"] = attempts_log
             return result
 
@@ -658,11 +763,11 @@ async def _panphoto_lookup_async(code: str) -> dict:
     raise RuntimeError(f"PAN lookup failed after {len(attempts_log)} attempts")
 
 
-# ════════════════════════════════════════════════════════════════════
+# ============================================================
 # FASTAPI APP
-# ════════════════════════════════════════════════════════════════════
+# ============================================================
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app):
     print("[startup] starting background proxy scanner...")
     threading.Thread(target=_scanner_loop, daemon=True).start()
     print("[startup] FastAPI ready")
@@ -729,11 +834,13 @@ async def scan():
 
 @app.get("/pan")
 async def pan_lookup(
-    pan: str = Query(..., description="PAN number, e.g. BNZPM2501F", min_length=10, max_length=10),
+    pan: str = Query(..., min_length=10, max_length=10),
 ):
     code = pan.strip().upper()
     if not PAN_RE.match(code):
-        raise HTTPException(status_code=400, detail="Invalid PAN format (e.g. BNZPM2501F)")
+        raise HTTPException(
+            status_code=400, detail="Invalid PAN format (e.g. BNZPM2501F)"
+        )
     try:
         return await _panphoto_lookup_async(code)
     except Exception as exc:
@@ -747,4 +854,5 @@ async def pan_lookup_path(pan: str):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("pan:app", host="0.0.0.0", port=5000, workers=1, log_level="info")
+
+    uvicorn.run("app:app", host="0.0.0.0", port=5000, workers=1, log_level="info")
